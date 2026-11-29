@@ -1,21 +1,34 @@
-# CS 445: Fashion-MNIST DNN
+# CS 445: Early-Exit Rules on Fashion-MNIST
 
-This project trains a feedforward deep neural network to classify clothing images.
-The main experiment now uses a DNN and Fashion-MNIST.
+This project compares early-exit stopping rules on a small multi-exit network
+that classifies clothing images. Easy images can stop at an early exit and save
+computation; the question is which stopping rule gives the best tradeoff between
+macro-F1 and computation.
 
 [Fashion-MNIST](https://github.com/zalandoresearch/fashion-mnist) contains 60,000
 training images and 10,000 test images. Each image is 28 by 28 pixels in grayscale,
-with one of ten clothing labels. This is a practical benchmark for a fully
-connected DNN.
+with one of ten clothing labels.
 
-The default network is:
+The network is a small multi-exit CNN:
 
-    28 x 28 image -> Flatten (784) -> Dense (256) -> ReLU -> Dropout
-                 -> Dense (128) -> ReLU -> Dropout -> Dense (10)
+    28 x 28 image -> 3x3 conv, stride 2 (16 channels, 14 x 14)
+                  -> blocks 1-3: residual 3x3 conv, 16 channels at 14 x 14
+                  -> block 4: residual 3x3 conv, stride 2, 32 channels at 7 x 7
+                  -> blocks 5-10: residual 3x3 conv, 32 channels at 7 x 7
 
-Each dense layer has its own weights. The model produces one prediction per
-image in a single forward pass. Training uses cross-entropy loss and AdamW,
-with dropout 0.2 and learning rate 0.001.
+Each block is shortcut(h) + Conv(ReLU(GroupNorm(h))) and is followed by its own
+head (GroupNorm, ReLU, average over the image, linear layer to 10 classes). Exit k
+is the head after block k, and no blocks or heads share weights (71,668
+parameters). A full pass costs 4,346,080 multiply-adds; stopping at exit k costs
+11.0, 21.4, 31.8, 37.6, 48.0, 58.4, 68.8, 79.2, 89.6 or 100% of that. Training
+uses the cross-entropy averaged over all ten exits, with AdamW at learning rate
+0.001.
+
+The first design was a multi-exit MLP (784->32 projection, ten 32->128->32
+residual blocks). Its validation macro-F1 was flat across exits (exit 10 did not
+beat exit 2), leaving the stopping rules nothing to trade off, so the project
+switched to the CNN. The MLP is still available with --architecture mlp and is
+preserved at the git tag mlp-multi-exit.
 
 ## Setup
 
@@ -24,45 +37,160 @@ with dropout 0.2 and learning rate 0.001.
 
 On macOS/Linux, use .venv/bin/python in place of .venv\Scripts\python.exe.
 
-## Train and evaluate
+## Prepare data and train
 
     .venv\Scripts\python.exe data.py
-    .venv\Scripts\python.exe train.py --epochs 12
-    .venv\Scripts\python.exe evaluate.py --checkpoint checkpoints/dnn.pt
+    .venv\Scripts\python.exe train.py --seed 0
+
+Training runs for 30 epochs. There are two ways to run it:
+
+**Fast, on a GPU.** The default, --device auto, uses an NVIDIA GPU (cuda) or an
+Apple-silicon Mac's GPU (mps) when one is available, and otherwise the CPU.
+
+    .venv/bin/python train.py --seed 0
+
+**On a slower computer, on the CPU.** Use a few threads; for this small network
+2 threads were faster than 6 on our test machine and leave the computer usable.
+Progress is saved after every epoch, so a run can be stopped with Ctrl+C (or by
+closing the laptop) and continued later with the same command plus --resume:
+
+    .venv\Scripts\python.exe train.py --seed 0 --device cpu --threads 2
+    .venv\Scripts\python.exe train.py --seed 0 --device cpu --threads 2 --resume
+
+A resumed run continues exactly where it stopped, and --resume refuses to continue
+if the model, data or training settings differ (only --epochs, --device and
+--threads may change). Free Google Colab GPUs (cuda) are another option.
+
+| Computer (one epoch, about 54,000 images) | Time per epoch | 30 epochs |
+|---|--:|--:|
+| Apple M5 Max GPU (mps) | 3.7 s | about 2 min |
+| Apple M5 Max CPU, 2 threads | 27 s | about 13 min |
+| Apple M5 Max CPU, 6 threads | 36 s | about 18 min |
+
+Older laptops will be slower on the CPU. train.py prints each epoch's time and
+an estimate for five seeds.
+
+The same seed gives slightly different numbers on a GPU and on a CPU, so train
+all five seeds used for the final results on one computer and device.
+Checkpoints record the device used.
 
 The first run downloads Fashion-MNIST from the publisher's HTTPS repository into
-data/vision/. The official training partition is split into 50,000 training and
-10,000 validation images using a fixed random split seed (7). The official
-10,000 test images remain separate. Pixels are scaled to [0, 1], then standardized
-using only the training split's mean and standard deviation.
+data/vision/. The official training partition is split into 54,000 training and
+6,000 validation images. The split is stratified, so validation has 600 images
+of each class, and it uses a fixed split seed (7) that stays the same across
+training seeds. The official 10,000 test images remain separate. Pixels are
+scaled to [0, 1] with no further normalization.
 
-Training saves the checkpoint with the highest validation accuracy, breaking
-ties with lower validation loss. The checkpoint includes the architecture,
-class names, split settings and normalization statistics. Evaluation restores
-these settings and reports loss, accuracy, macro-F1, class counts, a confusion
-matrix, and measured forward-pass time on validation and test images. Test
-metrics are not used for checkpoint selection.
+data.py prints class counts for each split and saves a summary to
+results/data_summary.json: class counts, pixel statistics for the training and
+validation images, a disjointness check and a fingerprint of the validation
+images. Test images are counted only.
+
+After each epoch, train.py scores every exit on the validation images (loss,
+accuracy and macro-F1). The checkpoint keeps the epoch with the best macro-F1
+averaged across exits, breaking ties with lower validation loss, so early exits
+count as much as the last one. Test images are not used in training or
+selection. The run reports its training time and an estimate for five seeds.
 
 Default outputs:
 
-- checkpoints/dnn.pt: best validation checkpoint.
-- checkpoints/dnn_training.json: epoch history and training settings.
-- results/dnn_evaluation.json: evaluation metrics.
+- results/data_summary.json: split summary from data.py.
+- checkpoints/multi_exit.pt: best validation checkpoint, with the architecture,
+  split settings and per-exit validation scores.
+- checkpoints/multi_exit_training.json: epoch-by-epoch validation scores for
+  every exit, epoch times and training settings.
+- checkpoints/multi_exit_resume.pt: progress saved after every epoch, used by
+  --resume.
+- results/multi_exit_val_outputs.npz and .json: every exit's validation outputs
+  and scores, from evaluate.py.
 
-To change the network or enable early stopping:
+Useful options:
 
-    .venv\Scripts\python.exe train.py --hidden-sizes 512 256 128 --dropout 0.3 --patience 4
+    .venv\Scripts\python.exe train.py --seed 1 --epochs 20 --patience 4
 
 --seed changes model initialization and training randomness. --split-seed changes
-which official training images are reserved for validation. Keep the split seed
-fixed when comparing architectures. --data-dir changes the download/cache
-directory; evaluation also accepts it to relocate a saved experiment.
---no-download requires the data to exist locally.
+which official training images are reserved for validation; keep it fixed across
+seeds. --architecture chooses cnn (default) or mlp; --channels and --downsample-at
+change the CNN, and --width and --block-hidden change the MLP. --data-dir
+changes the download/cache directory, and --no-download requires the data to
+exist locally.
+
+## Save per-exit outputs
+
+    .venv\Scripts\python.exe evaluate.py --checkpoint checkpoints/multi_exit.pt
+
+evaluate.py runs a trained network once over the validation images and saves
+every exit's logits, the labels and the image indices to
+results/multi_exit_val_outputs.npz, with per-exit accuracy, macro-F1 and loss in
+results/multi_exit_val_outputs.json. Threshold sweeps and stopping rules work
+from the .npz file with exit_outputs.load_exit_outputs, which needs only numpy:
+no PyTorch, model or images. An existing validation output is replaced only
+with --overwrite.
+
+Each output file also records the network's compute: multiply-adds per image for
+the stem, each block and each head (model.count_multiply_adds counts every
+convolution and linear-layer weight used; normalization, activations, pooling
+and biases are not counted). outputs.compute_profile() turns exit numbers into
+compute as a share of the full model:
+
+    profile = outputs.compute_profile()
+    profile.fractions()               # cost of stopping at each exit
+    profile.mean_fraction(exits)      # average cost for a stopping rule's exits
+
+Stopping at exit k costs the stem, blocks 1 to k and every head from 1 to k,
+because a stopping rule checks each of those heads. A fixed exit used on its own
+needs only its own head: pass all_heads=False. The full model (never stopping
+early) is 1.0.
+
+The official test images are for the single final evaluation. evaluate.py
+refuses --split test unless --confirm-final-test is also given, and never
+overwrites an existing test output.
+
+## Baselines and the confidence sweep
+
+    .venv\Scripts\python.exe logistic.py
+    .venv\Scripts\python.exe sweep.py results/multi_exit_val_outputs.npz --logistic results/logistic_val_outputs.npz
+
+logistic.py fits the sanity baseline, multinomial logistic regression on the 784
+pixels (full-batch L-BFGS from zeros with a fixed L2 penalty of 1e-4, no tuning),
+on the training images and saves its validation outputs.
+
+sweep.py works from saved validation outputs only and reports:
+
+- every fixed exit used on its own (compute charges only that exit's head);
+- never stopping early, which must reproduce the last exit exactly;
+- confidence-only stopping (Kaya et al.): from exit 2 onward, stop once the top
+  class probability reaches a threshold, for thresholds from 0.10 to 1 - 1e-7
+  (the exits are often overconfident, so many useful thresholds are above 0.99);
+- the logistic-regression baseline, when given;
+- a random sample of validation images with every exit's prediction, to inspect.
+
+Results go to results/<name>_val_baselines.json. sweep.py refuses test-split
+outputs unless --final-test is given. Stopping rules live in rules.py (numpy
+only); applying a rule to saved outputs picks the same exits as running the
+network one exit at a time.
+
+## Figures
+
+    .venv\Scripts\python.exe plots.py exits --series "CNN=results/multi_exit_val_outputs.npz" --logistic results/logistic_val_outputs.npz
+    .venv\Scripts\python.exe plots.py confidence results/multi_exit_val_baselines.json
+
+plots.py draws from saved validation outputs only and writes PNGs, each with a
+CSV of the plotted numbers, to results/figures/:
+
+- exits: validation macro-F1 and accuracy at every exit (up to two networks,
+  given as NAME=outputs.npz), with the logistic-regression baseline as a
+  reference line;
+- confidence: macro-F1 against compute for the fixed exits and confidence-only
+  stopping, from sweep.py's results, with the 40%, 60% and 80% budgets marked.
 
 ## Offline pipeline check
 
-    .venv\Scripts\python.exe train.py --demo --epochs 2 --out checkpoints/dnn_demo.pt
-    .venv\Scripts\python.exe evaluate.py --checkpoint checkpoints/dnn_demo.pt --out results/dnn_demo.json
+    .venv\Scripts\python.exe data.py --demo
+    .venv\Scripts\python.exe train.py --demo --epochs 2 --out checkpoints/demo.pt
+    .venv\Scripts\python.exe evaluate.py --checkpoint checkpoints/demo.pt
+    .venv\Scripts\python.exe logistic.py --demo
+    .venv\Scripts\python.exe sweep.py results/demo_val_outputs.npz --logistic results/logistic_demo_val_outputs.npz
 
 Demo mode creates artificial ten-class images for checking the code. Its metrics
 are not Fashion-MNIST benchmark results.
@@ -74,10 +202,20 @@ are not Fashion-MNIST benchmark results.
 
 ## Project files
 
-- data.py: image loading, train/validation split and normalization.
-- model.py: feedforward DNN.
-- train.py: DNN training, validation checkpointing and epoch history.
-- evaluate.py: DNN classification metrics and forward-pass timing.
+- data.py: image loading, stratified train/validation split, [0, 1] scaling and split summary.
+- model.py: the multi-exit CNN and MLP (sharing stop-anywhere sequential
+  inference) and a helper that rebuilds either from a checkpoint.
+- train.py: multi-exit training, per-exit validation scoring, checkpoint
+  selection, timing, GPU/CPU choice and resuming.
+- evaluate.py: runs a checkpoint over the validation (or, once, the test) images
+  and saves every exit's outputs.
+- exit_outputs.py: saving and loading those outputs, per-exit metrics and
+  compute accounting, with numpy only.
+- rules.py: stopping rules applied to saved outputs (numpy only).
+- logistic.py: the logistic-regression baseline on pixels.
+- sweep.py: fixed exits, never-stop check, confidence sweep and a sample of
+  predictions to inspect.
+- plots.py: figures (with CSV tables) from saved validation outputs.
 - tests/: offline tests for the data pipeline, model, training and evaluation.
 
 ## Earlier EEG experiment
@@ -88,7 +226,6 @@ EEG checkpoints cannot be evaluated with the current commands.
 
 ## Limitations
 
-Forward-pass timings exclude image loading and device transfers.
 Use multiple training seeds and hold out the test set when comparing model
 settings. No trained accuracy is assumed from the architecture alone.
 
@@ -97,5 +234,7 @@ settings. No trained accuracy is assumed from the architecture alone.
 AI assistance: ChatGPT wrote and checked the initial model, data pipeline, training,
 evaluation, and tests. The research experiments and interpretation remain ongoing.
 
-Claude (Anthropic) helped plan the early-exit experiments and removed the EEG code
-from this branch.
+Claude (Anthropic) helped plan the early-exit experiments, removed the EEG code,
+and wrote the stratified split, the multi-exit MLP and CNN, multi-exit training,
+per-exit evaluation, compute accounting, the baselines and confidence sweep, the figures
+and their tests.
